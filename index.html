@@ -1720,11 +1720,11 @@
                 </div>
                 <div class="card stat-card">
                     <div class="stat-value" id="frigo-produced-forms">0</div>
-                    <div class="stat-label">Prodotte dal 21/07/25</div>
+                    <div class="stat-label" id="frigo-produced-label">Prodotte</div>
                 </div>
                 <div class="card stat-card">
                     <div class="stat-value" id="frigo-taken-forms">0</div>
-                    <div class="stat-label">Vendute dal 21/07/25</div>
+                    <div class="stat-label" id="frigo-taken-label">Uscite</div>
                 </div>
                 <div class="card stat-card">
                     <div class="stat-value" id="frigo-capacity">0%</div>
@@ -1736,11 +1736,17 @@
             <div class="card">
                 <h3>ℹ️ Come vengono calcolate le forme in cella</h3>
                 <div style="background: rgba(16, 185, 129, 0.1); padding: 12px; border-radius: 8px; font-size: 0.9em; line-height: 1.5;">
-                    <strong>📈 Forme Prodotte:</strong> dalla tabella <code>produzione_cella_frigo</code><br>
-                    <strong>📉 Forme Vendute:</strong> formaggio fresco + forme stagionate (tabelle <code>vendite</code> e <code>fatturato</code>)<br>
-                    <strong>🧊 Forme in Cella:</strong> giacenza al 20/07/2025 + prodotte − vendute<br>
-                    <strong>📌 20/07/2025:</strong> unificazione di fresche, stagionate e mezze forme; la correzione fatta quel giorno vale come giacenza iniziale, non come produzione
+                    <strong>📈 Entrate:</strong> forme prodotte (tabella <code>produzione_cella_frigo</code>)<br>
+                    <strong>📉 Uscite:</strong> forme portate in negozio con "aggiungi" (<code>prodotti_aggiunti</code>) + forme spedite direttamente dalla cella (fatture a Emme)<br>
+                    <strong>🧊 Forme in Cella:</strong> ultimo conteggio fisico + entrate − uscite<br>
+                    <strong>📌 Prima del 01/09/2026:</strong> vecchio calcolo della cassa (prodotte − vendute)
                 </div>
+            </div>
+
+            <!-- CONTEGGI FISICI E CORREZIONI -->
+            <div class="card">
+                <h3>📋 Conteggi fisici e differenze</h3>
+                <div id="frigo-conteggi" style="font-size:0.9em;"></div>
             </div>
 
             <!-- GRAFICI CELLA FRIGO -->
@@ -4939,31 +4945,71 @@
         // ==========================================
         // CELLA FRIGO - modello di calcolo
         // ==========================================
-        // Forme uscite dalla cella = vendute (vendite + fatturato), come nel programma cassa del PC.
-        // prodotti_aggiunti non va usato: e' il rifornimento del bancone, non un'uscita dalla cella.
-        //
-        // Fino al 20/07/2025 fresche, stagionate e mezze forme erano separate; quel giorno e' stata
-        // registrata una produzione fittizia per far tornare il conto. Tutto cio' che e' successo fino
-        // a quel giorno compreso diventa la GIACENZA INIZIALE e non viene mostrato come produzione.
+        // Fino al primo conteggio fisico (CELLA_CONTEGGI) vale il vecchio modello della cassa:
+        //   uscite = forme vendute (vendite + fatturato).
+        // Dal primo conteggio in poi vale il modello reale di come si lavora:
+        //   le forme escono dalla cella intere con "aggiungi" (prodotti_aggiunti) e vanno in negozio,
+        //   oppure escono direttamente dalla cella verso un cliente (fatturatori in USCITE_DIRETTE_CELLA, es. Emme).
+        // Ogni conteggio fisico riallinea la giacenza: la differenza tra teorico e contato e' una correzione.
         const FRIGO_INIZIO = '2025-07-20';
         const FRIGO_CAPIENZA = 3000;
 
-        function frigoPrelievi() {
-            return [...stockData.vendite, ...stockData.fatturato];
-        }
+        // Conteggi fisici della cella (giacenza a fine giornata). Aggiungere qui ogni nuovo conteggio.
+        const CELLA_CONTEGGI = [
+            { data: '2026-09-01', forme: 1543, nota: 'Conteggio in cella (sopra 801, sotto 742)' },
+            { data: '2026-12-19', forme: 902, nota: '848 in cella + 54 in salamoia (produzione del 17/12)' }
+        ];
+        // Clienti a cui le forme vengono spedite direttamente dalla cella, senza passare da "aggiungi"
+        const USCITE_DIRETTE_CELLA = ['emme'];
+        const MODELLO_REALE_DAL = CELLA_CONTEGGI.length ? CELLA_CONTEGGI[0].data : '9999-12-31';
 
         function formeUscite(r) {
             return (parseFloat(r.formaggio) || 0) + (parseFloat(r.forma_stagionata) || 0);
         }
 
+        function isUscitaDirettaCella(r) {
+            const f = (r.fatturatore || '').trim().toLowerCase();
+            return USCITE_DIRETTE_CELLA.some(n => f.startsWith(n));
+        }
+
+        // Elenco unico delle uscite dalla cella: { data, forme, tipo }
+        let _frigoPrelieviCache = null, _frigoCacheKey = null;
+        function frigoPrelievi() {
+            const key = stockData.vendite.length + '|' + stockData.fatturato.length + '|' + stockData.prodotti_aggiunti.length;
+            if (_frigoPrelieviCache && _frigoCacheKey === key) return _frigoPrelieviCache;
+            const out = [];
+            // Vecchio modello: vendite + fatturato fino al primo conteggio
+            [...stockData.vendite, ...stockData.fatturato].forEach(r => {
+                if (r.data <= MODELLO_REALE_DAL) {
+                    const q = formeUscite(r);
+                    if (q) out.push({ data: r.data, forme: q, tipo: 'venduta' });
+                }
+            });
+            // Modello reale: "aggiungi" verso il negozio + spedizioni dirette dalla cella
+            stockData.prodotti_aggiunti.forEach(r => {
+                if (r.data > MODELLO_REALE_DAL) {
+                    const q = formeUscite(r);
+                    if (q) out.push({ data: r.data, forme: q, tipo: 'negozio' });
+                }
+            });
+            stockData.fatturato.forEach(r => {
+                if (r.data > MODELLO_REALE_DAL && isUscitaDirettaCella(r)) {
+                    const q = formeUscite(r);
+                    if (q) out.push({ data: r.data, forme: q, tipo: 'diretta' });
+                }
+            });
+            _frigoPrelieviCache = out; _frigoCacheKey = key;
+            return out;
+        }
+
         function frigoGiacenzaIniziale() {
             let tot = 0;
             allData.produzione_cella_frigo.forEach(r => { if (r.data <= FRIGO_INIZIO) tot += parseFloat(r.forme) || 0; });
-            frigoPrelievi().forEach(r => { if (r.data <= FRIGO_INIZIO) tot -= formeUscite(r); });
+            frigoPrelievi().forEach(r => { if (r.data <= FRIGO_INIZIO) tot -= r.forme; });
             return tot;
         }
 
-        // Solo movimenti reali (dopo la data di inizio), eventualmente filtrati per periodo
+        // Movimenti reali (dopo la data di inizio), eventualmente filtrati per periodo
         function frigoMovimenti(startDate = null, endDate = null) {
             const inPeriodo = d => d > FRIGO_INIZIO && (!startDate || d >= startDate) && (!endDate || d <= endDate);
             return {
@@ -4972,19 +5018,42 @@
             };
         }
 
-        function frigoGiacenzaAl(dataInclusa) {
-            let tot = frigoGiacenzaIniziale();
-            const { produzione, prelievi } = frigoMovimenti(null, dataInclusa);
-            produzione.forEach(r => tot += parseFloat(r.forme) || 0);
-            prelievi.forEach(r => tot -= formeUscite(r));
+        // Giacenza teorica a fine giornata partendo da un punto (data esclusa) con un valore noto
+        function frigoTeoricoDa(dataBase, valoreBase, dataInclusa) {
+            let tot = valoreBase;
+            allData.produzione_cella_frigo.forEach(r => { if (r.data > dataBase && r.data <= dataInclusa) tot += parseFloat(r.forme) || 0; });
+            frigoPrelievi().forEach(r => { if (r.data > dataBase && r.data <= dataInclusa) tot -= r.forme; });
             return tot;
         }
 
+        // Giacenza a fine giornata: riparte dall'ultimo conteggio fisico, se c'e'
+        function frigoGiacenzaAl(dataInclusa) {
+            const conteggi = CELLA_CONTEGGI.filter(c => c.data <= dataInclusa);
+            if (conteggi.length) {
+                const c = conteggi[conteggi.length - 1];
+                return frigoTeoricoDa(c.data, c.forme, dataInclusa);
+            }
+            return frigoTeoricoDa(FRIGO_INIZIO, frigoGiacenzaIniziale(), dataInclusa);
+        }
+
+        // Per ogni conteggio: quanto diceva il calcolo e quanto si e' contato
+        function frigoCorrezioni() {
+            return CELLA_CONTEGGI.map((c, i) => {
+                const prec = CELLA_CONTEGGI[i - 1];
+                const teorico = prec
+                    ? frigoTeoricoDa(prec.data, prec.forme, c.data)
+                    : frigoTeoricoDa(FRIGO_INIZIO, frigoGiacenzaIniziale(), c.data);
+                return { ...c, teorico, differenza: c.forme - teorico };
+            });
+        }
+
         function calculateCurrentFrigoForms() {
+            const currentForms = frigoGiacenzaAl('9999-12-31');
+            const ultimo = CELLA_CONTEGGI.length ? CELLA_CONTEGGI[CELLA_CONTEGGI.length - 1] : null;
+            const dal = ultimo ? ultimo.data : FRIGO_INIZIO;
             const { produzione, prelievi } = frigoMovimenti();
-            const formsProduced = produzione.reduce((t, r) => t + (parseFloat(r.forme) || 0), 0);
-            const formsTaken = prelievi.reduce((t, r) => t + formeUscite(r), 0);
-            const currentForms = frigoGiacenzaIniziale() + formsProduced - formsTaken;
+            const formsProduced = produzione.filter(r => r.data > dal).reduce((t, r) => t + (parseFloat(r.forme) || 0), 0);
+            const formsTaken = prelievi.filter(r => r.data > dal).reduce((t, r) => t + r.forme, 0);
             const capacity = Math.round((currentForms / FRIGO_CAPIENZA) * 100);
 
             const currentEl = document.getElementById('frigo-current-forms');
@@ -4995,6 +5064,23 @@
             document.getElementById('frigo-produced-forms').textContent = Math.round(formsProduced);
             document.getElementById('frigo-taken-forms').textContent = Math.round(formsTaken);
             document.getElementById('frigo-capacity').textContent = `${capacity}%`;
+            const fmt = d => d.split('-').reverse().join('/');
+            const lp = document.getElementById('frigo-produced-label');
+            const lt = document.getElementById('frigo-taken-label');
+            if (lp) lp.textContent = `Prodotte dal ${fmt(dal)}`;
+            if (lt) lt.textContent = `Uscite dal ${fmt(dal)}`;
+
+            const box = document.getElementById('frigo-conteggi');
+            if (box) {
+                box.innerHTML = frigoCorrezioni().map(c => {
+                    const d = Math.round(c.differenza * 10) / 10;
+                    const col = Math.abs(d) <= 10 ? '#10b981' : (Math.abs(d) <= 50 ? '#f59e0b' : '#ef4444');
+                    return `<div style="display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid rgba(148,163,184,0.15);">
+                        <div><strong>${fmt(c.data)}</strong><br><span style="font-size:0.85em;opacity:0.8;">${c.nota}</span></div>
+                        <div style="text-align:right;white-space:nowrap;">calcolo ${Math.round(c.teorico)} → contate ${c.forme}<br>
+                        <strong style="color:${col};">${d > 0 ? '+' : ''}${d} forme</strong></div></div>`;
+                }).join('');
+            }
         }
 
         function createFrigoTrendChart(startDate = null, endDate = null) {
@@ -5005,21 +5091,19 @@
                 activeCharts['frigo-trend'].destroy();
             }
 
-            // Saldo alla fine del giorno prima dell'inizio del periodo
-            let runningTotal = frigoGiacenzaIniziale();
-            if (startDate && startDate > FRIGO_INIZIO) {
-                const giornoPrima = new Date(startDate + 'T12:00:00');
-                giornoPrima.setDate(giornoPrima.getDate() - 1);
-                runningTotal = frigoGiacenzaAl(localISODate(giornoPrima));
-            }
-
             const { produzione, prelievi } = frigoMovimenti(startDate, endDate);
-            const daily = {};
-            produzione.forEach(r => daily[r.data] = (daily[r.data] || 0) + (parseFloat(r.forme) || 0));
-            prelievi.forEach(r => daily[r.data] = (daily[r.data] || 0) - formeUscite(r));
-
-            const sortedDates = Object.keys(daily).sort();
-            const cumulativeStock = sortedDates.map(d => Math.round(runningTotal += daily[d]));
+            const giorni = new Set();
+            produzione.forEach(r => giorni.add(r.data));
+            prelievi.forEach(r => giorni.add(r.data));
+            CELLA_CONTEGGI.forEach(c => {
+                if (c.data > FRIGO_INIZIO && (!startDate || c.data >= startDate) && (!endDate || c.data <= endDate)) giorni.add(c.data);
+            });
+            const sortedDates = [...giorni].sort();
+            const cumulativeStock = sortedDates.map(d => Math.round(frigoGiacenzaAl(d)));
+            const contati = sortedDates.map(d => {
+                const c = CELLA_CONTEGGI.find(x => x.data === d);
+                return c ? c.forme : null;
+            });
 
             const labels = sortedDates.map(d => {
                 const date = new Date(d);
@@ -5038,6 +5122,14 @@
                         tension: 0.2,
                         pointRadius: 0,
                         fill: true
+                    }, {
+                        label: 'Conteggio fisico',
+                        data: contati,
+                        borderColor: '#f59e0b',
+                        backgroundColor: '#f59e0b',
+                        pointRadius: 6,
+                        pointStyle: 'rectRot',
+                        showLine: false
                     }, {
                         label: `Capienza massima (${FRIGO_CAPIENZA})`,
                         data: sortedDates.map(() => FRIGO_CAPIENZA),
@@ -5096,7 +5188,7 @@
                 if (!dailyBalance[date]) {
                     dailyBalance[date] = { produced: 0, taken: 0 };
                 }
-                dailyBalance[date].taken += (parseFloat(record.formaggio) || 0) + (parseFloat(record.forma_stagionata) || 0);
+                dailyBalance[date].taken += record.forme;
             });
 
             const sortedDates = Object.keys(dailyBalance).sort();
